@@ -1,0 +1,297 @@
+<?php
+// --- Backend logic first ---
+
+// Redirect URL setting
+$redirect_dashboard = home_url('/89-2/');
+
+// Automatically generate referral code and link for new users
+add_action('user_register', function($user_id) {
+    $user = get_userdata($user_id);
+    $username = $user->user_login;
+
+    $referral_code = strtolower($username) . '-' . wp_generate_password(4, false);
+    update_user_meta($user_id, 'referral_code', $referral_code);
+    update_user_meta($user_id, 'referral_link', home_url('/login-2/?ref=' . $referral_code));
+});
+
+// Password Change for logged-in users
+if (is_user_logged_in() && isset($_POST['auth_action']) && $_POST['auth_action']==='change_password') {
+    $user_id = get_current_user_id();
+    $new_password = $_POST['new_password'];
+    $confirm_password = $_POST['confirm_password'];
+
+    if($new_password !== $confirm_password) $password_error = "Passwords do not match.";
+    elseif(strlen($new_password) < 6) $password_error = "Password must be at least 6 characters.";
+    else {
+        wp_set_password($new_password, $user_id);
+        wp_mail(wp_get_current_user()->user_email, "NeEarn Password Changed", "Your password was successfully changed. If this wasn't you, contact NeEarn Team immediately.");
+        $password_success = "Password changed successfully.";
+        wp_set_auth_cookie($user_id);
+        wp_set_current_user($user_id);
+        wp_redirect($redirect_dashboard);
+        exit;
+    }
+}
+
+// Initialize inviter info for referral display
+$inviter_name = '';
+if(isset($_GET['ref'])){
+    $referral_code_get = sanitize_text_field($_GET['ref']);
+    $inviter_user = get_users(['meta_key'=>'referral_code','meta_value'=>$referral_code_get,'number'=>1]);
+    if(!empty($inviter_user)) $inviter_name = $inviter_user[0]->user_login;
+}
+
+// Sign-Up / Sign-In / Forgot Password
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+
+    // Sign-Up
+    if(isset($_POST['auth_action']) && $_POST['auth_action']==='signup'){
+        $username = sanitize_user($_POST['username']);
+        $email = sanitize_email($_POST['email']);
+        $password = $_POST['password'];
+
+        // Capture referral code from GET or input box
+        $referral = '';
+        $inviter_user = null;
+        if(isset($_GET['ref'])) $referral = sanitize_text_field($_GET['ref']);
+        elseif(isset($_POST['referral_code'])) $referral = sanitize_text_field($_POST['referral_code']);
+
+        if(username_exists($username) || email_exists($email)) $error='Username or email already exists.';
+        else {
+            $user_id = wp_create_user($username,$password,$email);
+            if(!is_wp_error($user_id)){
+                
+                if($referral){
+                    update_user_meta($user_id,'referral_code_used',$referral);
+
+                    $inviter_user_array = get_users(['meta_key'=>'referral_code','meta_value'=>$referral,'number'=>1]);
+                    if(!empty($inviter_user_array)){
+                        $inviter_user = $inviter_user_array[0];
+                        $inviter_id = $inviter_user->ID;
+
+                        // Track referral
+                        $referrals = get_user_meta($inviter_id, 'referrals', true) ?: [];
+                        $referrals[] = $user_id;
+                        update_user_meta($inviter_id, 'referrals', $referrals);
+
+                        // Apply discounts
+                        $invitee_wallet = get_user_meta($user_id, 'wallet_balance', true) ?: 0;
+                        $invitee_wallet += 15; // 15% bonus for invitee
+                        update_user_meta($user_id, 'wallet_balance', $invitee_wallet);
+
+                        $inviter_wallet = get_user_meta($inviter_id, 'wallet_balance', true) ?: 0;
+                        $inviter_wallet += 30; // 30% bonus for inviter
+                        update_user_meta($inviter_id, 'wallet_balance', $inviter_wallet);
+                    }
+                }
+
+                wp_mail($email,"Welcome to NeEarn","Hi $username, welcome! Login at ".$redirect_dashboard);
+                wp_mail(get_option('admin_email'),"New User Registration","User $username ($email) just registered.");
+                wp_set_current_user($user_id);
+                wp_set_auth_cookie($user_id);
+                wp_redirect($redirect_dashboard);
+                exit;
+            } else $error='Error creating user.';
+        }
+    }
+
+    // Sign-In
+    if(isset($_POST['auth_action']) && $_POST['auth_action']==='signin'){
+        $username = sanitize_user($_POST['username']);
+        $password = $_POST['password'];
+
+        $creds=['user_login'=>$username,'user_password'=>$password,'remember'=>true];
+        $user = wp_signon($creds,false);
+        if(is_wp_error($user)) $error='Invalid username or password.';
+        else {
+            wp_mail(wp_get_current_user()->user_email,"NeEarn Login Alert","Hi $username, you just logged in successfully.");
+            wp_redirect($redirect_dashboard);
+            exit;
+        }
+    }
+
+    // Forgot Password Reset
+    if(isset($_POST['auth_action']) && $_POST['auth_action']==='forgot_password'){
+        $email = sanitize_email($_POST['email']);
+        $new_password = $_POST['new_password'];
+        $confirm_password = $_POST['confirm_password'];
+        $user = get_user_by('email',$email);
+
+        if(!$user) $forgot_error = "Email not found.";
+        elseif($new_password!==$confirm_password) $forgot_error="Passwords do not match.";
+        elseif(strlen($new_password)<6) $forgot_error="Password must be at least 6 characters.";
+        else {
+            wp_set_password($new_password,$user->ID);
+            wp_mail($email,"NeEarn Password Reset","Your password was successfully reset. If this wasn't you, contact NeEarn Team immediately.");
+            $forgot_success = "Password reset successfully. You can now log in.";
+            wp_redirect($redirect_dashboard);
+            exit;
+        }
+    }
+}
+?>
+
+<style>
+.auth-wrapper{perspective:1000px; display:flex; justify-content:center; align-items:center; min-height:80vh; font-family:sans-serif;}
+.auth-card{width:320px; transform-style: preserve-3d; transition: transform 0.8s cubic-bezier(0.68,-0.55,0.265,1.55); position: relative;}
+.auth-front, .auth-back{position:absolute; width:100%; backface-visibility:hidden; background:#fff; padding:20px; border-radius:15px; box-shadow:0 8px 24px rgba(0,0,0,0.2);}
+.auth-back{transform: rotateY(180deg);}
+.auth-card.flipped{transform: rotateY(180deg);}
+button.auth-toggle-btn{width:100%; padding:12px; margin:10px 0; border:none; border-radius:8px; background:#0073aa; color:#fff; font-size:16px; cursor:pointer; transition: transform 0.3s ease;}
+button.auth-toggle-btn:hover{transform: scale(1.05);}
+.auth-form{display:flex; flex-direction:column; gap:12px;}
+.auth-form.hidden{display:none;}
+.auth-form input{width:100%; padding:12px; border-radius:8px; border:1px solid #ccc;}
+.auth-form button{padding:12px; border:none; border-radius:8px; background:#0073aa; color:#fff; cursor:pointer; transition: transform 0.3s ease;}
+.auth-form button:hover{transform: scale(1.05);}
+.eye-toggle{position:absolute; right:30px; top:calc(50% + 5px); cursor:pointer;}
+.back-to-buttons{cursor:pointer; color:#0073aa; text-align:center; margin-top:10px;}
+.error-message{color:red; text-align:center; margin-bottom:10px;}
+.success-message{color:green; text-align:center; margin-bottom:10px;}
+#ref-info{margin-bottom:10px; font-size:14px;}
+</style>
+
+<div class="auth-wrapper">
+<div class="auth-card" id="auth-card">
+
+<!-- Front Buttons -->
+<div class="auth-front">
+<h2 style="text-align:center;">Welcome to NeEarn</h2>
+<button class="auth-toggle-btn" data-target="signup">Sign Up</button>
+<button class="auth-toggle-btn" data-target="signin">Sign In</button>
+</div>
+
+<!-- Back Forms -->
+<div class="auth-back">
+
+<?php if(!empty($error)) echo '<div class="error-message">'.esc_html($error).'</div>'; ?>
+<?php if(!empty($password_error)) echo '<div class="error-message">'.esc_html($password_error).'</div>'; ?>
+<?php if(!empty($password_success)) echo '<div class="success-message">'.esc_html($password_success).'</div>'; ?>
+<?php if(!empty($forgot_error)) echo '<div class="error-message">'.esc_html($forgot_error).'</div>'; ?>
+<?php if(!empty($forgot_success)) echo '<div class="success-message">'.esc_html($forgot_success).'</div>'; ?>
+
+<!-- Sign Up -->
+<form id="signup-form" method="POST" class="auth-form hidden" style="position:relative;">
+<h3 style="text-align:center;">Sign Up</h3>
+<input type="text" name="username" placeholder="Username" required>
+<input type="email" name="email" placeholder="Email" required>
+<input type="password" name="password" placeholder="Password" required>
+<input type="text" name="referral_code" id="referral_code" placeholder="Referral Code (optional)">
+<p id="ref-info" style="text-align:center; color:#0073aa; display:none;">
+  Invited by <span id="inviter-name"></span> — You get <strong>15% discount</strong>, Inviter gets <strong>30%</strong>
+</p>
+<span class="eye-toggle" onclick="togglePassword(this)">👁️</span>
+<input type="hidden" name="auth_action" value="signup">
+<button type="submit">Sign Up</button>
+<p class="back-to-buttons">← Back</p>
+</form>
+
+<!-- Sign In -->
+<form id="signin-form" method="POST" class="auth-form hidden" style="position:relative;">
+<h3 style="text-align:center;">Sign In</h3>
+<input type="text" name="username" placeholder="Username" required>
+<input type="password" name="password" placeholder="Password" required>
+<span class="eye-toggle" onclick="togglePassword(this)">👁️</span>
+<input type="hidden" name="auth_action" value="signin">
+<button type="submit">Sign In</button>
+<p style="text-align:right; cursor:pointer; color:#0073aa;" onclick="showForgot()">Forgot Password?</p>
+<p class="back-to-buttons">← Back</p>
+</form>
+
+<!-- Forgot Password Form -->
+<form id="forgot-form" method="POST" class="auth-form hidden" style="position:relative;">
+<h3 style="text-align:center;">Reset Password</h3>
+<input type="email" name="email" placeholder="Your Email" required>
+<input type="password" name="new_password" placeholder="New Password" required>
+<input type="password" name="confirm_password" placeholder="Confirm Password" required>
+<span class="eye-toggle" onclick="togglePassword(this)">👁️</span>
+<input type="hidden" name="auth_action" value="forgot_password">
+<button type="submit">Reset Password</button>
+<p class="back-to-buttons">← Back</p>
+</form>
+
+<!-- Password Change for logged-in users -->
+<?php if(is_user_logged_in()): ?>
+<form id="password-form" method="POST" class="auth-form hidden" style="position:relative;">
+<h3 style="text-align:center;">Change Password</h3>
+<input type="password" name="new_password" placeholder="New Password" required>
+<input type="password" name="confirm_password" placeholder="Confirm Password" required>
+<span class="eye-toggle" onclick="togglePassword(this)">👁️</span>
+<input type="hidden" name="auth_action" value="change_password">
+<button type="submit">Change Password</button>
+<p class="back-to-buttons">← Back</p>
+</form>
+<?php endif; ?>
+
+</div>
+</div>
+</div>
+
+<script>
+const toggleButtons=document.querySelectorAll('.auth-toggle-btn');
+const card=document.getElementById('auth-card');
+const backButtons=document.querySelectorAll('.back-to-buttons');
+const forgotForm=document.getElementById('forgot-form');
+const signinForm=document.getElementById('signin-form');
+
+toggleButtons.forEach(btn=>{
+    btn.addEventListener('click', ()=>{
+        card.classList.add('flipped');
+        if(btn.dataset.target==='signup'){
+            document.getElementById('signup-form').classList.remove('hidden');
+            signinForm.classList.add('hidden');
+            if(forgotForm) forgotForm.classList.add('hidden');
+            const pwForm=document.getElementById('password-form');
+            if(pwForm) pwForm.classList.add('hidden');
+        } else {
+            signinForm.classList.remove('hidden');
+            document.getElementById('signup-form').classList.add('hidden');
+            if(forgotForm) forgotForm.classList.add('hidden');
+            const pwForm=document.getElementById('password-form');
+            if(pwForm) pwForm.classList.add('hidden');
+        }
+    });
+});
+
+backButtons.forEach(btn=>{
+    btn.addEventListener('click', ()=>{
+        card.classList.remove('flipped');
+        document.getElementById('signup-form').classList.add('hidden');
+        signinForm.classList.add('hidden');
+        if(forgotForm) forgotForm.classList.add('hidden');
+        const pwForm=document.getElementById('password-form');
+        if(pwForm) pwForm.classList.add('hidden');
+    });
+});
+
+function togglePassword(el){
+    const input=el.previousElementSibling;
+    if(input.type==='password') input.type='text';
+    else input.type='password';
+}
+
+function showForgot(){
+    card.classList.add('flipped');
+    signinForm.classList.add('hidden');
+    document.getElementById('signup-form').classList.add('hidden');
+    if(forgotForm) forgotForm.classList.remove('hidden');
+}
+
+// Auto-fill referral code and show inviter info
+window.addEventListener('DOMContentLoaded', () => {
+    const urlParams = new URLSearchParams(window.location.search);
+    const ref = urlParams.get('ref');
+    const refInput = document.getElementById('referral_code');
+    const refInfo = document.getElementById('ref-info');
+    const inviterNameEl = document.getElementById('inviter-name');
+
+    if(ref && refInput && refInfo && inviterNameEl){
+        refInput.value = ref;
+        const inviterName = '<?php echo esc_js($inviter_name); ?>';
+        if(inviterName){
+            inviterNameEl.textContent = inviterName;
+            refInfo.style.display = 'block';
+        }
+    }
+});
+</script>
